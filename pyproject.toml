@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rbbrbndbx-gateway"
+version = "0.1.0"
+description = "RubberBandBox MCP policy door: grants, approvals and labels for CLI tool calls"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+dependencies = ["rubberbandbox @ git+https://github.com/lowcache/rubberbandbox.git@54b599a"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+rbbrbndbx-gateway = "rbbrbndbx_gateway.gateway:cli"
+
+[tool.setuptools.packages.find]
+include = ["rbbrbndbx_gateway*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
