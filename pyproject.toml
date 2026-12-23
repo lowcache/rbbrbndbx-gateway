@@ -9,7 +9,7 @@ description = "RubberBandBox MCP policy door: grants, approvals and labels for C
 requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
-dependencies = ["rubberbandbox @ git+https://github.com/lowcache/rubberbandbox.git@54b599a"]
+dependencies = ["rubberbandbox>=0.2.1"]
 
 [project.optional-dependencies]
 dev = ["pytest"]
