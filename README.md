@@ -13,17 +13,16 @@ configuration, deployment recipe and open limits.
 Depends on `rubberbandbox>=0.2.1` (contains `Sandbox.act`, `Sandbox.add_kind`,
 `Sandbox.receive_prepare/receive_finish` and `McpAdapter.add_tool`).
 
-Local test run using the library's dev shell (bwrap, nsenter, mcp-server-filesystem):
+Local test run using the library's dev shell (bwrap, nsenter, mcp-server-filesystem), from this
+directory with the library checked out beside it:
 
 ```sh
-cd ../rubberbandbox
-PYTHONPATH="$PWD/../lowcache-git/rbbrbndbx-gateway:$PWD" \
-  nix develop -c python -m pytest "$PWD/../lowcache-git/rbbrbndbx-gateway/tests" -q
+nix develop ../rubberbandbox -c env PYTHONPATH="$PWD:$PWD/../rubberbandbox" python -m pytest -q
 ```
 
-Install and run:
+Install and run (neither package is on PyPI):
 
 ```sh
-pip install .
+pip install "rubberbandbox @ git+https://github.com/lowcache/rubberbandbox@v0.2.1" .
 rbbrbndbx-gateway --state DIR --config gateway.json   # or: python -m rbbrbndbx_gateway
 ```

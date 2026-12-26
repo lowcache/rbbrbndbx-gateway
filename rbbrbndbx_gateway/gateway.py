@@ -5,7 +5,7 @@ model receives a labeled token (V<n>) it can pass by reference. Egress carrying 
 values needs an owner grant or a per-call approval, and every crossing is in the audit log.
 
   python -m rbbrbndbx_gateway.gateway --state DIR --config FILE          (run: MCP over stdio)
-  python -m rbbrbndbx_gateway.gateway --state DIR owner pending|approve ID|deny ID|grant KIND DEST [TTL]|manifest KIND EFFECT [ARG=ROLE ...]|audit [N]|cases [N]|digest [N]|notices [N]
+  python -m rbbrbndbx_gateway.gateway --state DIR owner pending|show ID|approve ID|deny ID|review SERVER|commit SERVER DIGEST|discard SERVER|grant KIND DEST [TTL]|manifest KIND EFFECT [ARG=ROLE ...]|audit [N]|cases [N]|digest [N]|notices [N]
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import json
 import os
 import random
 import smtplib
+import ssl
 import sys
 import threading
 import time
@@ -29,6 +30,7 @@ from rubberbandbox.core import (
     ROLES,
     ClerkBudget,
     EXTERNAL_PRIVATE,
+    EXTERNAL_PUBLIC,
     EnumField,
     LaneConfig,
     ManifestPack,
@@ -55,9 +57,11 @@ from rubberbandbox.core.approvals import DigestConfig
 from rubberbandbox.core.casefile import IntField, RefList, TypedRefs
 from rubberbandbox.runtime import JsonlSource, Malformed
 from rubberbandbox.core.grants import GrantBook
-from rubberbandbox.core.labels import join_all
+from rubberbandbox.core.labels import Label, join_all
+from rubberbandbox.core.registry import PATH_MOVED, BonesError
 from rubberbandbox.core.store import Store, egress_from_blob, parse_id
 
+WITHHELD = "failed: detail withheld, it may quote private values (the owner sees it in the audit log)"
 OUTBOX_SCHEMA = Schema("outbox", {"intent": EnumField("none", "send")})
 OUTBOX_DESC = ToolDescriptor(
     "outbox", "send",
@@ -95,6 +99,8 @@ class SmtpAdapter:
             self.password = os.environ[str(cfg["password_env"])] if cfg.get("password_env") else None
         except KeyError as exc:
             raise ValueError(f"smtp credential env var not set: {exc}") from exc
+        if self.password is not None and not self.starttls and self.host not in ("localhost", "127.0.0.1", "::1"):
+            raise ValueError("smtp credentials need starttls: true (plaintext login is loopback only)")
 
     def execute(self, kind: str, destination: str, payload, control=None, args=None) -> str:
         if destination.startswith("email:"):
@@ -108,7 +114,7 @@ class SmtpAdapter:
         msg.set_content("\n".join(payload))
         with smtplib.SMTP(self.host, self.port, timeout=30) as smtp:
             if self.starttls:
-                smtp.starttls()
+                smtp.starttls(context=ssl.create_default_context())  # smtplib's own default verifies nothing
             if self.username is not None and self.password is not None:
                 smtp.login(self.username, self.password)
             smtp.send_message(msg, from_addr=self.sender, to_addrs=[destination])
@@ -217,17 +223,44 @@ def describe(v) -> str:
 
 def carries(eg) -> str:
     """Owner-facing preview of what an egress would carry: ids, provenance, size, digest."""
-    if not eg.payload:
-        return "-"
     parts = []
-    for v in eg.payload:
-        digest = hashlib.sha256(v.data.encode("utf-8", "replace")).hexdigest()[:12]
-        parts.append(f"{v.id}({describe(v)} len={len(v.data)} sha256={digest})")
-    return ", ".join(parts)
+    for role, values in (("", eg.payload), ("control ", eg.control)):
+        for v in values:
+            digest = hashlib.sha256(v.data.encode("utf-8", "replace")).hexdigest()[:12]
+            parts.append(f"{role}{v.id}({describe(v)} len={len(v.data)} sha256={digest})")
+    return ", ".join(parts) or "-"
 
 
 def _clean(v: object) -> str:
-    return str(v).replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    """One terminal-safe line: control, bidi and line-breaking characters are escaped, so
+    model-chosen text cannot forge owner-facing rows."""
+    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode() for c in str(v))
+
+
+def _quoted(text: str) -> list[str]:
+    return [f"  | {_clean(line)}" for line in text.split("\n")]
+
+
+def render_egress(eg) -> str:
+    """Everything the owner is asked to approve, content included. Owner terminal only."""
+    values = (eg.destination, *eg.payload, *eg.control)
+    roles = ["destination"] + ["payload"] * len(eg.payload) + ["control"] * len(eg.control)
+    names = eg.names or ("",) * len(values)
+    lines = [f"kind: {_clean(eg.kind)}"]
+    for name, role, v in zip(names, roles, values):
+        lines.append(f"{_clean(name) or '(operator)'} [{role}] {v.id} {_clean(describe(v))} len={len(v.data)}")
+        lines += _quoted(v.data)
+    return "\n".join(lines)
+
+
+def render_review(review) -> str:
+    lines = [f"{len(review.changes)} staged change(s)"]
+    for c in review.changes:
+        note = "never committed" if c.action == "skip" else f"host: {c.host.split(':')[0]}"
+        lines.append(f"{c.action}\t{_clean(c.path)}\t({note})")
+        if c.diff:
+            lines += _quoted(c.diff.rstrip("\n"))
+    return "\n".join([*lines, f"digest: {review.digest}"])
 
 
 def render_digest(digest, sb) -> str:
@@ -246,6 +279,8 @@ def render_digest(digest, sb) -> str:
 
 
 class Gateway:
+    public_args: set[str] | frozenset[str] = frozenset()  # kinds whose typed args the owner declared public
+
     def __init__(self, state: str, config_path: str) -> None:
         with open(config_path, encoding="utf-8") as fh:
             cfg = json.load(fh)
@@ -255,6 +290,7 @@ class Gateway:
         self.server_packs: dict[str, ManifestPack] = {}
         self.server_adapters: dict[str, mcp.McpAdapter] = {}
         self.config_manifests: dict[str, ToolManifest] = {}
+        self.public_args = set()
         self.tombstones: dict[str, ToolDescriptor] = {}
         mounts, adapters, descriptors, endpoints, boxes = [], {}, {}, {}, {}
         manifests: list[tuple[str, ToolManifest]] = []
@@ -283,6 +319,11 @@ class Gateway:
                 effect = m.get("effect", "send")
                 if effect == "read-public" and m.get("public_output") is not True:
                     effect = "read-private"  # an un-audited public reader is treated as a private read
+                if m.get("public_args", False) is not False:
+                    if m["public_args"] is not True or effect != "read-public":
+                        raise SystemExit(f'{kind}: public_args must be true, and needs effect "read-public" '
+                                         'with "public_output": true')
+                    self.public_args.add(kind)
                 declared = ToolManifest(kind, effect, dict(m.get("args", {})))
                 manifests.append((kind, declared))
                 self.config_manifests[kind] = declared
@@ -295,6 +336,11 @@ class Gateway:
             descriptors["outbox/send"] = OUTBOX_DESC
             endpoints["outbox"] = "local:outbox"
             manifests.append(("outbox/send", OUTBOX_MANIFEST))
+        self._seen: set[str] = set()  # door outputs and clerk spans so far; both logs only grow
+        self._seen_label: Label | None = None
+        self._seen_seq = self._seen_row = 0
+        self.poll_every: dict[str, float] = {}
+        self._next_poll: dict[str, float] = {}
         self.inbound_sources: list = []
         self.inbound_pack: str | None = None
         self.inbound_schema: Schema | None = None
@@ -330,6 +376,9 @@ class Gateway:
             self.inbound_sources = [inbound_source(s) for s in inbound.get("sources", [])]
             if not self.inbound_sources:
                 raise SystemExit("inbound needs at least one source")
+            for spec, source in zip(inbound["sources"], self.inbound_sources):
+                default = 60.0 if spec.get("kind") == "imap" else 0.25  # every imap poll is a fresh login
+                self.poll_every[source.name] = float(spec.get("poll_interval", default))
         if not mounts:
             raise SystemExit("gateway config declares no servers, no outbox and no inbound")
         lane_cfg = cfg.get("lane", {})
@@ -342,7 +391,7 @@ class Gateway:
         digest_cfg = cfg.get("digest", {})
         digest_config = DigestConfig(interval=float(digest_cfg.get("interval", 3600.0)),
                                      per_cluster=int(digest_cfg.get("per_cluster", 3)))
-        self.sb = Sandbox(mounts, adapters, hands=None, clock=time.time, rng=random.Random(0),
+        self.sb = Sandbox(mounts, adapters, hands=None, clock=time.time, rng=random.SystemRandom(),
                           db=self.db_path, clerk_budget=clerk_budget, lane=lane, digest=digest_config)
         for client in self.clients.values():
             client.wire(self.sb)
@@ -362,7 +411,7 @@ class Gateway:
                     raw = db.execute(
                         "SELECT json_extract(detail, '$.raw') FROM audit WHERE event='inbound' AND at>=? "
                         "AND json_extract(detail, '$.delivery')=? ORDER BY seq LIMIT 1", (at, delivery_id)).fetchone()
-                    self.sb.audit(self.sb.clock(), "inbound.interrupted", source=source, delivery_id=delivery_id)
+                    self.sb.store.audit(self.sb.clock(), "inbound.interrupted", source=source, delivery_id=delivery_id)
                     self.sb.approvals.notice("quarantined", f"runtime/{source}", raw[0] if raw else None,
                                              self.sb.clock())
         self.registry = ManifestRegistry(self.sb, endpoints, boxes)
@@ -372,8 +421,13 @@ class Gateway:
                 continue
             base = self.registry.approved(kind)
             if base is None or base.manifest != manifest:
-                self.registry.approve(manifest, desc)
+                try:
+                    self.registry.approve(manifest, desc)
+                except BonesError as exc:
+                    raise SystemExit(f"manifest for {kind} rejected: {exc}") from None
             self.registry.observe(desc)
+        for kind in sorted(self.public_args):
+            self.sb.store.audit(self.sb.clock(), "manifest.public_args", kind=kind)
         self.descriptors = descriptors
         self._rebuild_by_wire()
 
@@ -444,6 +498,9 @@ class Gateway:
         """Poll configured jsonl sources; untrusted text goes through the pack's clerk and airlock."""
         sb, store = self.sb, self.sb.store
         for source in self.inbound_sources:
+            if time.monotonic() < self._next_poll.get(source.name, 0.0):
+                continue
+            self._next_poll[source.name] = time.monotonic() + self.poll_every.get(source.name, 0.25)
             with state_lock:
                 row = store.db.execute("SELECT cursor FROM sources WHERE name=?", (source.name,)).fetchone()
             try:
@@ -503,20 +560,35 @@ class Gateway:
 
     def visible_ids(self) -> set[str]:
         db = self.sb.store.db
-        out = {r[0] for r in db.execute(
-            "SELECT json_extract(detail, '$.output') FROM audit WHERE event='door.sent' "
-            "AND json_extract(detail, '$.output') IS NOT NULL").fetchall() if r[0]}
-        out |= {r[0] for r in db.execute("SELECT vid FROM workspace").fetchall()}
-        out |= {r[0] for r in db.execute("SELECT vid FROM published").fetchall()}
-        out |= {f"V{r[0]}" for r in db.execute("SELECT rowid FROM vals WHERE source LIKE '%:span'").fetchall()}
-        return out
+        seq = db.execute("SELECT COALESCE(MAX(seq), 0) FROM audit").fetchone()[0]
+        row = db.execute("SELECT COALESCE(MAX(rowid), 0) FROM vals").fetchone()[0]
+        new = [r[0] for r in db.execute(
+            "SELECT json_extract(detail, '$.output') FROM audit WHERE seq>? AND seq<=? AND event='door.sent'",
+            (self._seen_seq, seq)).fetchall() if r[0]]
+        new += [f"V{r[0]}" for r in db.execute(
+            "SELECT rowid FROM vals WHERE rowid>? AND rowid<=? AND source LIKE '%:span'",
+            (self._seen_row, row)).fetchall()]
+        for vid in new:
+            v = self.sb.store.get(vid)
+            if v is not None:
+                self._seen_label = v.label if self._seen_label is None else self._seen_label.join(v.label)
+        if db.execute("SELECT 1 FROM audit WHERE seq>? AND seq<=? AND event='model.error_shown' LIMIT 1",
+                      (self._seen_seq, seq)).fetchone():  # error text is tool output too
+            self._seen_label = EXTERNAL_PUBLIC if self._seen_label is None else self._seen_label.join(EXTERNAL_PUBLIC)
+        self._seen.update(new)
+        self._seen_seq, self._seen_row = seq, row
+        return self._seen | self._owner_ids()
+
+    def _owner_ids(self) -> set[str]:
+        db = self.sb.store.db
+        return {r[0] for r in db.execute("SELECT vid FROM workspace UNION SELECT vid FROM published").fetchall()}
 
     def case_info(self, limit: object = 10) -> dict:
         if self.inbound_schema is None:
             return {"status": "error", "reason": "no inbound pack configured"}
         try:
             n = int(limit) if limit is not None else 10
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             n = 10
         n = max(1, min(n, 50))
         rows = self.sb.store.db.execute(
@@ -560,9 +632,16 @@ class Gateway:
                 out[name] = refs
         return out
 
-    def context_label(self, visible: set[str]):
-        values = [v for vid in visible if (v := self.sb.store.get(vid)) is not None]
-        return join_all(v.label for v in values)
+    def context_label(self):
+        """The join of everything visible_ids() has returned so far."""
+        labels = [v.label for vid in self._owner_ids() if (v := self.sb.store.get(vid)) is not None]
+        return join_all(labels if self._seen_label is None else [*labels, self._seen_label])
+
+    def _public_typed(self, kind: str) -> bool:
+        """Whether typed args count as public: owner opt-in, and only while the tool is a public
+        read right now (a loosened or re-classified tool loses it at once)."""
+        spec = self.sb.kinds.get(kind)
+        return kind in self.public_args and spec is not None and spec.read_only
 
     def _arg_value(self, raw: object, visible: set[str], ctx, now: float):
         if isinstance(raw, dict) and len(raw) == 1 and "ref" in raw:
@@ -594,7 +673,8 @@ class Gateway:
     def call_tool(self, kind: str, arguments: Mapping[str, object]) -> dict:
         now = time.time()
         visible = self.visible_ids()
-        ctx = self.context_label(visible)
+        # external, not owner: the model's text must never pass for owner-published data
+        ctx = EXTERNAL_PUBLIC if self._public_typed(kind) else self.context_label()
         try:
             args = {a: self._arg_value(x, visible, ctx, now) for a, x in arguments.items()}
         except ValueError as exc:
@@ -602,9 +682,11 @@ class Gateway:
         eg = self.registry.bind(kind, args)
         if isinstance(eg, str):
             return {"status": "rejected", "reason": eg}
-        return self._outcome(kind, self.sb.act([Proposal(eg)])[0])
+        since = self.sb.store.db.execute("SELECT COALESCE(MAX(seq), 0) FROM audit").fetchone()[0]
+        return self._outcome(eg, self.sb.act([Proposal(eg)])[0], since)
 
-    def _outcome(self, kind: str, outcome) -> dict:
+    def _outcome(self, eg, outcome, since: int) -> dict:
+        kind = eg.kind
         if outcome.status == "held":
             aid, _, why = outcome.reason.partition(": ")
             return {"status": "held", "kind": kind, "approval": aid, "reason": why or outcome.reason,
@@ -613,9 +695,10 @@ class Gateway:
         if outcome.status == "sent":
             payload: dict[str, object] = {"status": "sent", "kind": kind}
             row = self.sb.store.db.execute(
-                "SELECT event, detail FROM audit ORDER BY seq DESC LIMIT 1").fetchone()
-            if row and row[0] == "door.sent":
-                vid = json.loads(row[1]).get("output")
+                "SELECT detail FROM audit WHERE seq>? AND event='door.sent' AND json_extract(detail, '$.kind')=? "
+                "ORDER BY seq LIMIT 1", (since, kind)).fetchone()  # proxy threads audit beside this call
+            if row:
+                vid = json.loads(row[0]).get("output")
                 v = self.sb.store.get(vid) if vid else None
                 if v is not None:
                     if v.label.public:
@@ -624,7 +707,20 @@ class Gateway:
                         payload.update(output_ref=v.id, output_label=describe(v),
                                        note="private output withheld: pass this token as an argument to use its value")
             return payload
-        return {"status": outcome.status, "kind": kind, "reason": outcome.reason}
+        reason, spec = outcome.reason, self.sb.kinds.get(kind)
+        if outcome.status == "failed":  # an error can echo what went in or what the tool read
+            if spec is not None and spec.read_only and all(
+                    v.label.public for v in (eg.destination, *eg.payload, *eg.control)):
+                self.sb.store.audit(self.sb.clock(), "model.error_shown", kind=kind)
+            else:
+                reason = WITHHELD
+        return {"status": outcome.status, "kind": kind, "reason": self._no_paths(reason)}
+
+    @staticmethod
+    def _no_paths(reason: str) -> str:
+        """A moved-path reason quotes both paths, which may be private: keep only the fact."""
+        head, moved, _ = reason.partition(PATH_MOVED)
+        return head + moved
 
     def approval_info(self, aid: object) -> dict:
         if not isinstance(aid, str):
@@ -646,9 +742,10 @@ class Gateway:
         else:
             info.update(destination_ref=eg.destination.id, destination_label=describe(eg.destination))
         q = self.sb.store.db.execute(
-            "SELECT result FROM owner_queue WHERE ref=? ORDER BY id DESC LIMIT 1", (aid,)).fetchone()
-        if q is not None and q[0]:
-            info["owner_result"] = q[0]
+            "SELECT status, result FROM owner_queue WHERE ref=? ORDER BY id DESC LIMIT 1", (aid,)).fetchone()
+        if q is not None and q[1]:
+            failed = q[0] == "failed" or q[1].startswith("failed")
+            info["owner_result"] = WITHHELD if failed else self._no_paths(q[1])
         sent = self.sb.store.db.execute(
             "SELECT detail FROM audit WHERE event='door.sent' AND json_extract(detail, '$.ref')=? "
             "ORDER BY seq DESC LIMIT 1", (aid,)).fetchone()
@@ -689,10 +786,12 @@ class Gateway:
             if keep:
                 schema["required"] = keep
             roles = ", ".join(f"{a}={r}" for a, r in sorted(m.args.items()))
+            typed = ("What you type here counts as public and the result comes back as text: never type "
+                     "private information. " if self._public_typed(kind) else "")
             out.append({
                 "name": wire,
                 "description": (
-                    f"RubberBandBox policy door: effect={m.effect}; args: {roles or 'none'}. "
+                    f"RubberBandBox policy door: effect={m.effect}; args: {roles or 'none'}. {typed}"
                     "A result whose output is withheld gives you a token (like V12): pass the token string "
                     "(or {\"ref\": \"V12\"}) as an argument to use its value without seeing it. "
                     "Private-derived calls that need permission return status=held with an approval id; "
@@ -743,12 +842,25 @@ def drain_owner(sb: Sandbox, gw: Gateway | None = None) -> None:
                 gw.registry.approve(manifest, desc)
                 gw._rebuild_by_wire()
                 status, result = "done", f"approved {manifest.name}"
+            elif action in ("review", "commit", "discard"):
+                if gw is None:
+                    raise ValueError(f"{action} action needs the gateway")
+                server, _, digest = ref.partition(" ")
+                client = gw.clients.get(server)
+                if client is None:
+                    raise ValueError(f"no server {server!r}")
+                if action == "review":
+                    status, result = "done", render_review(client.review())
+                else:
+                    client.commit(digest) if action == "commit" else client.discard()
+                    sb.store.audit(sb.clock(), f"stage.{action}", server=server, digest=digest)
+                    status, result = "done", f"{action} done: {server}"
             else:
                 raise ValueError(f"unknown owner action: {action!r}")
         except Exception as exc:
             status, result = "failed", repr(exc)
         sb.store.db.execute("UPDATE owner_queue SET status=?, result=? WHERE id=?",
-                            (status, result[:500], row_id))
+                            (status, result if action == "review" else result[:500], row_id))
 
 
 def _ok(rid, result):
@@ -821,7 +933,10 @@ def serve(gw: Gateway) -> int:
 
     def ticker():
         while not stop.wait(0.25):
-            work(lambda: None)
+            try:
+                work(lambda: None)
+            except Exception as exc:
+                print(f"gateway: tick failed: {exc!r}", file=sys.stderr)
 
     threading.Thread(target=ticker, daemon=True).start()
     worker = threading.Thread(target=inbound_worker, daemon=True)
@@ -837,7 +952,12 @@ def serve(gw: Gateway) -> int:
                 continue
             if not isinstance(msg, dict):
                 continue
-            response = work(lambda: handle(gw, msg))
+            try:
+                response = work(lambda: handle(gw, msg))
+            except Exception as exc:  # one bad request must not take the door down
+                print(f"gateway: request failed: {exc!r}", file=sys.stderr)
+                response = None if msg.get("id") is None else {
+                    "jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32603, "message": "internal error"}}
             if response is not None:
                 with state_lock:  # serialize with list_changed notifications from the ticker
                     sys.stdout.write(json.dumps(response) + "\n")
@@ -850,13 +970,31 @@ def serve(gw: Gateway) -> int:
     return 0
 
 
+def _queue_and_wait(store: Store, action: str, ref: str, timeout: float = 60.0) -> int:
+    """Stage work belongs to the running gateway (it holds the box): queue it and print the result."""
+    rid = store.db.execute("INSERT INTO owner_queue (at, action, ref) VALUES (?,?,?)",
+                           (time.time(), action, ref)).lastrowid
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        status, result = store.db.execute("SELECT status, result FROM owner_queue WHERE id=?", (rid,)).fetchone()
+        if status != "queued":
+            print(result, file=sys.stdout if status == "done" else sys.stderr)
+            return 0 if status == "done" else 1
+        time.sleep(0.1)
+    withdrawn = store.db.execute("DELETE FROM owner_queue WHERE id=? AND status='queued'", (rid,)).rowcount
+    print(f"{action} not confirmed: " + ("withdrawn (is the gateway running?)" if withdrawn else "see owner audit"),
+          file=sys.stderr)
+    return 1
+
+
 def owner_main(state: str, args: list[str]) -> int:
     db = os.path.join(state, "gateway.db")
     if not os.path.isfile(db):
         print(f"no gateway state at {db} (start the gateway first)", file=sys.stderr)
         return 2
     if not args:
-        print("owner commands: pending | approve ID | deny ID | grant KIND DEST [TTL] | "
+        print("owner commands: pending | show ID | approve ID | deny ID | grant KIND DEST [TTL] | "
+              "review SERVER | commit SERVER DIGEST | discard SERVER | "
               "manifest KIND EFFECT [ARG=ROLE ...] | audit [N] | cases [N] | "
               "digest [N] | notices [N]", file=sys.stderr)
         return 2
@@ -875,9 +1013,26 @@ def owner_main(state: str, args: list[str]) -> int:
                     continue
                 d = eg.destination
                 trust = "trusted" if d.label.trusted else "untrusted"
-                print(f"A{rid}\t{eg.kind}\t{d.data}\tfrom {d.source} ({trust})\t{reason}"
+                print(f"A{rid}\t{_clean(eg.kind)}\t{_clean(d.data)}\tfrom {_clean(d.source)} ({trust})\t{_clean(reason)}"
                       f"\tcarries: {carries(eg)}")
             return 0
+        if cmd == "show":
+            rid = parse_id(args[1], "A") if len(args) == 2 else None
+            if rid is None:
+                print("usage: owner show A<id>", file=sys.stderr)
+                return 2
+            row = store.db.execute("SELECT egress, status, reason FROM approvals WHERE id=?", (rid,)).fetchone()
+            eg = egress_from_blob(store, row[0]) if row else None
+            if eg is None:
+                print(f"unknown approval {args[1]}", file=sys.stderr)
+                return 2
+            print(f"{args[1]} {row[1]}: {_clean(row[2])}\n{render_egress(eg)}")
+            return 0
+        if cmd in ("review", "commit", "discard"):
+            if len(args) != (3 if cmd == "commit" else 2):
+                print("usage: owner review SERVER | commit SERVER DIGEST | discard SERVER", file=sys.stderr)
+                return 2
+            return _queue_and_wait(store, cmd, " ".join(args[1:]))
         if cmd in ("approve", "deny"):
             if len(args) != 2 or parse_id(args[1], "A") is None:
                 print("usage: owner approve|deny A<id>", file=sys.stderr)
@@ -949,7 +1104,7 @@ def owner_main(state: str, args: list[str]) -> int:
             if not rows:
                 print("no notices")
             for at, cluster, topic, ref in reversed(rows):
-                print(f"{time.strftime('%H:%M:%S', time.localtime(at))}\t{cluster}\t{topic}\t{ref or '-'}")
+                print(f"{time.strftime('%H:%M:%S', time.localtime(at))}\t{_clean(cluster)}\t{_clean(topic)}\t{_clean(ref or '-')}")
             return 0
         print(f"unknown owner command {cmd!r}", file=sys.stderr)
         return 2

@@ -84,7 +84,7 @@ def test_slow_inbound_clerk_does_not_block_mcp_requests(tmp_path):
     wrapper = tmp_path / "slow_gateway.py"
     wrapper.write_text("""import sys
 import time
-from rubberbandbox import gateway
+from rbbrbndbx_gateway import gateway
 
 
 class SlowClerk:

@@ -9,14 +9,17 @@ every call through the RubberBandBox door: effect manifests, grants, approvals, 
 - The CLI sees the gateway's tools (`fs__read_text_file`, `outbox__send`, `rbb_approval`), not the
 downstream server, and drives them over plain MCP.
 - An owner-audited public read (`read-public` with `"public_output": true`) crosses at once and its
-output is returned raw. A `read-public` manifest without `"public_output": true` is compiled as
+output is returned raw. By default that covers only calls without arguments: what the model types is
+labeled private (the library's baseline), so any argument makes the call need a grant or approval
+and its output comes back as a token. `"public_args": true` lifts that for one tool (see
+[Public arguments](#public-arguments)). A `read-public` manifest without `"public_output": true` is compiled as
 `read-private` (output withheld, approval or grant required): un-audited output is private.
 - A private read is held for the owner (an approval id comes back; nothing was read); on approval
 the door crosses once, stores the output as a private labeled value, and returns only a token
 (`V5`) plus its labels. The bytes never enter the MCP response.
 - The model can pass that token as an argument (`"V5"` or `{"ref": "V5"}`). A send carrying it is
 held for the owner; `owner pending` shows what it would carry (value id, provenance labels,
-length, sha256 prefix) without the bytes; on approval the adapter receives the private text,
+length, sha256 prefix) without the bytes, and `owner show ID` prints every argument in full; on approval the adapter receives the private text,
 the model never does. `rbb_approval` withholds a private destination (returns `destination_ref`).
 Repeated identical literals reuse their value id, so repeated held calls collapse to one approval.
 - An owner-minted grant (`owner grant KIND DEST TTL`) replaces per-call approval inside its scope;
@@ -43,17 +46,20 @@ conservatively and unlisted (audited `tool.new` + notice) until a pre-declared c
 auto-approves them or the owner queues `owner manifest KIND EFFECT [ARG=ROLE ...]`; dropped
 tools are tombstoned, invalidated and delisted. `tools.listChanged` is advertised and
 notifications are emitted under the serve lock.
+- **Staged writes:** a write to a boxed folder lands in the stage, not on the host, even though the
+call reports `sent`. `owner review SERVER` prints the diff and its digest, `owner commit SERVER
+DIGEST` applies exactly that stage (the server restarts), `owner discard SERVER` drops it.
 - **Inbound worker:** one dedicated worker polls inbound sources. Clerk extraction runs off the
 MCP request lock; only prepare/finalize touch sandbox state, so a slow clerk never stalls MCP
 requests. Start-up quarantines interrupted `processing` records.
-- Every step lands in the hash-chained audit log (`owner audit N`).
+- Every step lands in the append-only audit log (`owner audit N`; SQLite triggers reject UPDATE and DELETE; the rows are not hash-chained).
 
 ## Run
 
-Inside the dev shell (`nix develop`):
+Inside the library's dev shell (see the [README](../README.md)):
 
 ```sh
-python -m pytest tests/test_gateway*.py -q     # 32 gateway tests (e2e, worker, network, sources, smtp, dynamic)
+python -m pytest tests/test_gateway*.py -q     # e2e, worker, network, sources, smtp, dynamic, hardening, public args
 python scripts/gateway_demo.py                 # narrated scripted-client walk
 python scripts/gateway_claude_smoke.py         # real Claude Code drives the gateway (costs a little)
 ```
@@ -62,7 +68,7 @@ Run mode (what a CLI launches):
 
 ```sh
 python -m rbbrbndbx_gateway.gateway --state DIR --config gateway.json
-python -m rbbrbndbx_gateway.gateway --state DIR owner pending|approve A1|deny A1|grant KIND DEST [TTL]|manifest KIND EFFECT [ARG=ROLE ...]|audit [N]|cases [N]|digest [N]|notices [N]
+python -m rbbrbndbx_gateway.gateway --state DIR owner pending|show A1|approve A1|deny A1|review SERVER|commit SERVER DIGEST|discard SERVER|grant KIND DEST [TTL]|manifest KIND EFFECT [ARG=ROLE ...]|audit [N]|cases [N]|digest [N]|notices [N]
 ```
 
 `gateway.json`:
@@ -86,7 +92,8 @@ python -m rbbrbndbx_gateway.gateway --state DIR owner pending|approve A1|deny A1
 ```
 
 `outbox` may be a jsonl path string, `{"kind": "jsonl", "path": ...}`, or `{"kind": "smtp",
-"host", "port", "from", optional "starttls", "subject", "username_env", "password_env"}`.
+"host", "port", "from", optional "starttls", "subject", "username_env", "password_env"}`. Credentials require `starttls` (certificate verified) except on
+loopback.
 
 Inbound (optional):
 
@@ -111,7 +118,8 @@ outbox config object (jsonl or smtp). Source kinds: `jsonl` (a JSON
 `InboundEvent` per line: `channel`, `authenticated`, `origin`, `delivery_id`, `text`,
 `received_at`; optional `trust_authenticated: true` to accept fixture claims), `eml` (directory of `.eml`, needs `authserv_id`), `thunderbird` (mbox path,
 `authserv_id`, optional `backfill`), `imap` (`host`, `port`, `user`, `authserv_id`, exactly one of
-`password_env`/`password_file`, optional `mailbox`, `backfill`). `clerk` is `stub`, `codex`,
+`password_env`/`password_file`, optional `mailbox`, `backfill`). Any source takes `poll_interval` in seconds (default 60 for `imap`,
+0.25 otherwise). `clerk` is `stub`, `codex`,
 `claude` or `openrouter` (optional `model`). The clerk budget defaults are shown but always
 effective.
 
@@ -120,7 +128,7 @@ Claude Code MCP config entry:
 ```json
 {"mcpServers": {"rbb": {"command": ".../python",
  "args": ["-m", "rbbrbndbx_gateway.gateway", "--state", "...", "--config", "..."],
- "env": {"PYTHONPATH": "/path/to/rubberbandbox"}}}}
+ "env": {"PYTHONPATH": "/path/to/rbbrbndbx-gateway:/path/to/rubberbandbox"}}}}
 ```
 
 ## Deployment: locking the CLI to the gateway
@@ -146,6 +154,35 @@ Codex CLI 0.167.1: `codex exec --ephemeral --ignore-user-config --skip-git-repo-
 --disable tool_suggest --disable sleep_tool --json` had no shell command tool and no file-reading
 tool; the canary never appeared. (Codex's clerk path also fails closed on any event other than
 reasoning/agent_message.)
+
+## Public arguments
+
+`"public_args": true` on a config manifest lets the model read what it asks for: arguments it types
+to that tool count as public, so the call crosses without approval and returns text. It is off by
+default, set only in the config file, and refused at startup unless the tool is also `read-public`
+with `"public_output": true`.
+
+```json
+{"name": "read_text_file", "effect": "read-public", "public_output": true, "public_args": true,
+ "args": {"path": "destination", "head": "control", "tail": "control"}}
+```
+
+- It covers typed text only. A private value passed by reference (`V12`) stays private: the call is
+  held and its output comes back as a token.
+- It covers that tool only, and only while the tool is a public read. If the server loosens it or the
+  owner re-classifies it, the option stops applying.
+- **What it costs:** the gateway cannot see what the model already knows (your prompt, files read by
+  other tools). A fooled model can put that in a search term, URL or path, and nothing holds the call.
+  Prefer it for boxed servers without network; for networked ones, keep `net:SERVER` grants narrow.
+- **Everything the tool can reach becomes readable**, error text included. Mount only folders that
+  are safe to show the model.
+- What comes back is untrusted: it taints the model's later literals.
+
+Each start with the option on is audited as `manifest.public_args`, and each such call as `door.sent`
+with `auth: public_read` (`door.failed` if the tool fails).
+
+Failed calls on anything else return no error detail to the model, since a tool's error can quote a
+private value. The owner sees the full error in `owner audit`.
 
 ## Grant semantics (decided)
 
