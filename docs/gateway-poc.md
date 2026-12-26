@@ -43,7 +43,8 @@ secrets by env-var name only); `email:` destinations are stripped for messaging-
 notices are connected. Servers signalling `tools/list_changed` are reconciled live: existing
 tools are re-observed (loosening reverts to conservative semantics), new tools are mounted
 conservatively and unlisted (audited `tool.new` + notice) until a pre-declared config manifest
-auto-approves them or the owner queues `owner manifest KIND EFFECT [ARG=ROLE ...]`; dropped
+auto-approves them or the owner queues `owner manifest KIND EFFECT [ARG=ROLE ...]`; a new tool whose
+config manifest is rejected is not served (audited `manifest.rejected` + notice); dropped
 tools are tombstoned, invalidated and delisted. `tools.listChanged` is advertised and
 notifications are emitted under the serve lock.
 - **Staged writes:** a write to a boxed folder lands in the stage, not on the host, even though the
@@ -59,7 +60,7 @@ requests. Start-up quarantines interrupted `processing` records.
 Inside the library's dev shell (see the [README](../README.md)):
 
 ```sh
-python -m pytest tests/test_gateway*.py -q     # e2e, worker, network, sources, smtp, dynamic, hardening, public args
+python -m pytest tests/test_gateway*.py -q     # e2e, worker, network, sources, smtp, dynamic, hardening, public args, overrides, withdrawal
 python scripts/gateway_demo.py                 # narrated scripted-client walk
 python scripts/gateway_claude_smoke.py         # real Claude Code drives the gateway (costs a little)
 ```
@@ -183,6 +184,53 @@ with `auth: public_read` (`door.failed` if the tool fails).
 
 Failed calls on anything else return no error detail to the model, since a tool's error can quote a
 private value. The owner sees the full error in `owner audit`.
+
+## Overrides
+
+Before approving a manifest, the library checks it against what the tool says about itself and stops
+startup when they disagree. `"overrides"` on a config manifest waives named checks for that one tool.
+It is off by default and set only in the config file (`owner manifest` cannot use it); an unknown name
+stops startup.
+
+| Name | Check it waives | What you take on |
+|---|---|---|
+| `destination_like` | an argument named or formatted like an address (`url`, `to`, `host`) must be a `destination` | grants no longer look at that argument: a grant for the tool covers every value of it |
+| `path_like` | on a boxed server, an argument named like a path must be a `destination` | the path reaches the server as typed, not canonicalised or matched to grants; only the box limits it |
+| `annotations` | the effect may not be milder than the tool's own hints | your effect is taken over the server's `destructiveHint`/`readOnlyHint` |
+
+A web fetcher. On a boxed server a `destination` is resolved as a file path, so a URL cannot be one:
+
+```json
+{"name": "fetch", "effect": "read-public", "public_output": true, "public_args": true,
+ "args": {"url": "control"}, "overrides": ["destination_like"]}
+```
+
+The calls go to `mcp:SERVER`; which hosts it reaches is decided by `net:SERVER` grants, per host and
+port. The path and query are not checked, so they can carry data to a granted host. Without
+`public_args`, `control` is the stricter role for a tool that is not `read-public`: a grant does not
+cover an untrusted `control` value, but does cover an untrusted `payload`.
+
+The filesystem server's `write_file`, which calls itself destructive although its writes are staged:
+
+```json
+{"name": "write_file", "effect": "write-staged",
+ "args": {"path": "destination", "content": "payload"}, "overrides": ["annotations"]}
+```
+
+Unlike `delete`, this can be granted (`owner grant fs/write_file /data`). Files still reach the host
+only through `owner commit`. The stage holds changes to the server's `folders` and nothing else: do not
+call a tool `write-staged` if it also acts over the network or a socket.
+
+Changing only `overrides` approves the manifest again at the next start, which ends the tool's grants and
+pending approvals; the names are in the `manifest.approve` audit row. If you remove one the tool still
+needs, startup stops.
+
+## Withdrawing a manifest
+
+Delete a tool's manifest entry (or its whole server) from the config and restart: its stored approval,
+grants and pending approvals end, and the tool is no longer listed. The audit row `manifest.withdrawn`
+records what was approved. A tool you last approved by hand with `owner manifest` is kept. While the
+config also declares a tool, the config wins at every start.
 
 ## Grant semantics (decided)
 

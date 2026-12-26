@@ -58,7 +58,7 @@ from rubberbandbox.core.casefile import IntField, RefList, TypedRefs
 from rubberbandbox.runtime import JsonlSource, Malformed
 from rubberbandbox.core.grants import GrantBook
 from rubberbandbox.core.labels import Label, join_all
-from rubberbandbox.core.registry import PATH_MOVED, BonesError
+from rubberbandbox.core.registry import OVERRIDABLE, PATH_MOVED, BonesError
 from rubberbandbox.core.store import Store, egress_from_blob, parse_id
 
 WITHHELD = "failed: detail withheld, it may quote private values (the owner sees it in the audit log)"
@@ -278,8 +278,20 @@ def render_digest(digest, sb) -> str:
     return "\n".join(lines)
 
 
+def declared_overrides(kind: str, raw: object) -> frozenset[str]:
+    """The library ignores names it does not know; here a typo must not pass for an accepted risk."""
+    allowed = f"overrides must be a list drawn from: {', '.join(sorted(OVERRIDABLE))}"
+    if not isinstance(raw, list):
+        raise SystemExit(f"{kind}: {allowed} (got {raw!r})")
+    unknown = [o for o in raw if not isinstance(o, str) or o not in OVERRIDABLE]
+    if unknown:
+        raise SystemExit(f"{kind}: {allowed} (unknown: {', '.join(map(repr, unknown))})")
+    return frozenset(raw)
+
+
 class Gateway:
     public_args: set[str] | frozenset[str] = frozenset()  # kinds whose typed args the owner declared public
+    config_overrides: Mapping[str, frozenset[str]] = {}  # kind -> library checks the owner waived in config
 
     def __init__(self, state: str, config_path: str) -> None:
         with open(config_path, encoding="utf-8") as fh:
@@ -291,6 +303,7 @@ class Gateway:
         self.server_adapters: dict[str, mcp.McpAdapter] = {}
         self.config_manifests: dict[str, ToolManifest] = {}
         self.public_args = set()
+        self.config_overrides = overrides = {}
         self.tombstones: dict[str, ToolDescriptor] = {}
         mounts, adapters, descriptors, endpoints, boxes = [], {}, {}, {}, {}
         manifests: list[tuple[str, ToolManifest]] = []
@@ -324,6 +337,7 @@ class Gateway:
                         raise SystemExit(f'{kind}: public_args must be true, and needs effect "read-public" '
                                          'with "public_output": true')
                     self.public_args.add(kind)
+                overrides[kind] = declared_overrides(kind, m.get("overrides", []))
                 declared = ToolManifest(kind, effect, dict(m.get("args", {})))
                 manifests.append((kind, declared))
                 self.config_manifests[kind] = declared
@@ -415,21 +429,51 @@ class Gateway:
                     self.sb.approvals.notice("quarantined", f"runtime/{source}", raw[0] if raw else None,
                                              self.sb.clock())
         self.registry = ManifestRegistry(self.sb, endpoints, boxes)
+        self._withdraw_undeclared({kind for kind, _ in manifests})
         for kind, manifest in manifests:
             desc = descriptors.get(kind)
             if desc is None:
                 continue
-            base = self.registry.approved(kind)
-            if base is None or base.manifest != manifest:
-                try:
-                    self.registry.approve(manifest, desc)
-                except BonesError as exc:
-                    raise SystemExit(f"manifest for {kind} rejected: {exc}") from None
+            try:
+                self._approve_declared(manifest, desc)
+            except BonesError as exc:
+                raise SystemExit(f"manifest for {kind} rejected: {exc}") from None
             self.registry.observe(desc)
         for kind in sorted(self.public_args):
             self.sb.store.audit(self.sb.clock(), "manifest.public_args", kind=kind)
         self.descriptors = descriptors
         self._rebuild_by_wire()
+
+    def _approve_declared(self, manifest: ToolManifest, desc: ToolDescriptor) -> None:
+        """Approve a config manifest unless the latest approval already has the same manifest and overrides."""
+        overrides = self.config_overrides.get(desc.kind, frozenset())
+        base = self.registry.approved(desc.kind)
+        if base is not None and base.manifest == manifest:
+            row = self.sb.store.db.execute("SELECT overrides FROM manifests WHERE tool=? AND version=?",
+                                           (desc.kind, base.version)).fetchone()
+            if set(json.loads(row[0])) == overrides:
+                return
+        self.registry.approve(manifest, desc, overrides)
+
+    def _withdraw_undeclared(self, declared: set[str]) -> None:
+        """Forget approvals whose config entry is gone. One the owner made by hand stays: it matches the
+        tool's last completed `owner manifest`, which never carries overrides."""
+        db, by_hand = self.sb.store.db, {}
+        for (ref,) in db.execute(
+                "SELECT ref FROM owner_queue WHERE action='manifest' AND status='done' ORDER BY id").fetchall():
+            spec = json.loads(ref)
+            by_hand[spec["kind"]] = ToolManifest(spec["kind"], spec["effect"], spec.get("args", {}))
+        rows = db.execute("SELECT tool, manifest, overrides FROM manifests m WHERE version="
+                          "(SELECT MAX(version) FROM manifests WHERE tool=m.tool) ORDER BY tool").fetchall()
+        for kind, blob, overrides in rows:
+            manifest, waived = ToolManifest(**json.loads(blob)), json.loads(overrides)
+            if kind in declared or (not waived and by_hand.get(kind) == manifest):
+                continue
+            self.sb.invalidate_kind(kind)
+            with self.sb.store.tx() as tx:
+                tx.execute("DELETE FROM manifests WHERE tool=?", (kind,))
+                self.sb.store.audit(self.sb.clock(), "manifest.withdrawn", kind=kind, effect=manifest.effect,
+                                    args=dict(manifest.args), overrides=waived)
 
     def _rebuild_by_wire(self) -> None:
         """The wire catalog is the owner-approved tools that are live right now: undeclared
@@ -441,7 +485,8 @@ class Gateway:
     def sync_tools(self) -> None:
         """Reconcile a server whose tools changed: existing tools are re-observed (loosening
         reverts), new tools are mounted conservatively and approved at once only when the
-        owner pre-declared a manifest for them in config, and dropped tools are tombstoned."""
+        owner pre-declared a manifest for them in config, and dropped tools are tombstoned.
+        A new tool whose declared manifest is rejected is treated as dropped."""
         for client in list(self.clients.values()):
             if not client.tools_changed:
                 continue
@@ -473,9 +518,14 @@ class Gateway:
                 self.registry.observe(d)
                 declared = self.config_manifests.get(d.kind)
                 if declared is not None:
-                    base = self.registry.approved(d.kind)
-                    if base is None or base.manifest != declared:
-                        self.registry.approve(declared, d)
+                    try:
+                        self._approve_declared(declared, d)
+                    except BonesError as exc:  # an older approval may exist: it must not stay usable
+                        now = self.sb.clock()
+                        self.sb.store.audit(now, "manifest.rejected", kind=d.kind, error=str(exc))
+                        self.sb.approvals.notice("manifest.rejected", server, d.kind, now)
+                        live.discard(d.kind)
+                        continue
                     self.registry.observe(d)
                 else:
                     now = self.sb.clock()
