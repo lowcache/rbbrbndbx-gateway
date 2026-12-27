@@ -33,10 +33,11 @@ jobs:
 
       - name: "Full test suite (a skip fails CI: a missing bwrap must not pass as green)"
         working-directory: gateway
+        # --basetemp: the box refuses read-only paths under /tmp, where some tests would put their fake servers.
         run: |
           set -o pipefail
           nix develop ../rubberbandbox -c env PYTHONPATH="$PWD:$PWD/../rubberbandbox" \
-            python -m pytest -q -rs 2>&1 | tee pytest.log
+            python -m pytest -q -rs --basetemp="$RUNNER_TEMP/pytest" 2>&1 | tee pytest.log
           if grep -qE '[0-9]+ skipped' pytest.log; then
             echo "::error::tests were skipped; CI must run the whole suite"
             exit 1
