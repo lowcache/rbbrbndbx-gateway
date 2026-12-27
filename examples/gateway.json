@@ -1,0 +1,30 @@
+{
+  "outbox": "/home/you/rbb/outbox.jsonl",
+  "servers": [
+    {
+      "name": "fs",
+      "command": ["/nix/store/REPLACE-ME/bin/mcp-server-filesystem", "/data"],
+      "folders": {"/data": "/home/you/notes"},
+      "stage": "/home/you/rbb/stage",
+      "manifests": [
+        {
+          "name": "list_allowed_directories",
+          "effect": "read-public",
+          "public_output": true,
+          "args": {}
+        },
+        {
+          "name": "read_text_file",
+          "effect": "read-private",
+          "args": {"path": "destination", "head": "control", "tail": "control"}
+        },
+        {
+          "name": "write_file",
+          "effect": "write-staged",
+          "args": {"path": "destination", "content": "payload"},
+          "overrides": ["annotations"]
+        }
+      ]
+    }
+  ]
+}

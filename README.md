@@ -13,11 +13,27 @@ The gateway lives here as its own package (`rbbrbndbx_gateway`) depending on the
 `rubberbandbox` library. See [docs/gateway-poc.md](docs/gateway-poc.md) for the full guide,
 configuration, deployment recipe and open limits.
 
+## Requirements
+
+- **Linux with Nix.** Every MCP server the gateway fronts must be a program in `/nix/store`: the box
+  shows it only its Nix runtime closure, and anything else is refused at startup. A server installed
+  with `npx`, `uvx` or `pip` will not start; package it with Nix first. `nix-store` must be on `PATH`.
+- `bwrap` (bubblewrap) on `PATH`, with overlay support and unprivileged user namespaces allowed.
+  Servers with `"network": true` also need `nsenter` (util-linux).
+- Python 3.11 or newer.
+
+A gateway with only an outbox or inbound mail, and no `servers`, needs just Python.
+
+## Getting started
+
+[examples/](examples/) has a complete `gateway.json` and the setup commands for Claude Code, Codex and agy.
+
 ## Development
 
-Depends on `rubberbandbox>=0.2.1` (contains `Sandbox.act`, `Sandbox.add_kind`,
+Depends on `rubberbandbox>=0.2.1,<0.3` (the gateway reads the library's database tables directly, so a
+new minor version needs checking first; 0.2.1 contains `Sandbox.act`, `Sandbox.add_kind`,
 `Sandbox.receive_prepare/receive_finish`, `McpAdapter.add_tool/remove_tool` and the registry's
-`OVERRIDABLE` checks). At run time, MCP servers need `bwrap` on `PATH`, and networked ones also `nsenter`.
+`OVERRIDABLE` checks).
 
 Local test run using the library's dev shell (bwrap, nsenter, mcp-server-filesystem), from this
 directory with the library checked out beside it:

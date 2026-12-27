@@ -61,6 +61,8 @@ from rubberbandbox.core.labels import Label, join_all
 from rubberbandbox.core.registry import OVERRIDABLE, PATH_MOVED, BonesError
 from rubberbandbox.core.store import Store, egress_from_blob, parse_id
 
+from . import __version__
+
 WITHHELD = "failed: detail withheld, it may quote private values (the owner sees it in the audit log)"
 OUTBOX_SCHEMA = Schema("outbox", {"intent": EnumField("none", "send")})
 OUTBOX_DESC = ToolDescriptor(
@@ -152,7 +154,13 @@ def inbound_clerk(spec: Mapping[str, object]):
     if kind == "openrouter":
         from rubberbandbox.clerks.openrouter import DEFAULT_MODEL, OpenRouterClerk
         return OpenRouterClerk(schema, guide, model=str(model) if model else DEFAULT_MODEL)
-    raise SystemExit(f"unknown inbound clerk {kind!r}: stub | codex | claude | openrouter")
+    if kind == "llamacpp":
+        from rubberbandbox.clerks.llamacpp import DEFAULT_URL, LlamaCppClerk
+        try:
+            return LlamaCppClerk(schema, guide, url=str(spec.get("url", DEFAULT_URL)))
+        except ValueError as exc:
+            raise SystemExit(f"inbound clerk llamacpp: {exc}") from None
+    raise SystemExit(f"unknown inbound clerk {kind!r}: stub | codex | claude | openrouter | llamacpp")
 
 
 def _required(spec: Mapping[str, object], key: str) -> str:
@@ -926,7 +934,7 @@ def handle(gw: Gateway, msg: dict) -> dict | None:
         pv = params.get("protocolVersion")
         return _ok(rid, {"protocolVersion": pv if pv in mcp.SUPPORTED else mcp.PROTOCOL,
                          "capabilities": {"tools": {"listChanged": True}},
-                         "serverInfo": {"name": "rubberbandbox-gateway", "version": "0.1.0-poc"}})
+                         "serverInfo": {"name": "rubberbandbox-gateway", "version": __version__}})
     if method == "ping":
         return _ok(rid, {})
     if method == "tools/list":

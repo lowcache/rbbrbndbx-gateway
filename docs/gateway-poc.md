@@ -72,7 +72,7 @@ python -m rbbrbndbx_gateway.gateway --state DIR --config gateway.json
 python -m rbbrbndbx_gateway.gateway --state DIR owner pending|show A1|approve A1|deny A1|review SERVER|commit SERVER DIGEST|discard SERVER|grant KIND DEST [TTL]|manifest KIND EFFECT [ARG=ROLE ...]|audit [N]|cases [N]|digest [N]|notices [N]
 ```
 
-`gateway.json`:
+`gateway.json` (a complete one to copy is in [examples/](../examples/)):
 
 ```json
 {
@@ -121,7 +121,8 @@ outbox config object (jsonl or smtp). Source kinds: `jsonl` (a JSON
 `authserv_id`, optional `backfill`), `imap` (`host`, `port`, `user`, `authserv_id`, exactly one of
 `password_env`/`password_file`, optional `mailbox`, `backfill`). Any source takes `poll_interval` in seconds (default 60 for `imap`,
 0.25 otherwise). `clerk` is `stub`, `codex`,
-`claude` or `openrouter` (optional `model`). The clerk budget defaults are shown but always
+`claude` or `openrouter` (optional `model`), or `llamacpp` (a llama.cpp `llama-server` you run on this machine;
+optional `url`, default `http://127.0.0.1:8088`, loopback only; the server picks the model). The clerk budget defaults are shown but always
 effective.
 
 Claude Code MCP config entry:

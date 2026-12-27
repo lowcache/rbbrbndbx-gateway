@@ -1,0 +1,43 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          path: gateway
+
+      # The oldest library version pyproject.toml allows; its dev shell supplies bwrap and the test server.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: lowcache/rubberbandbox
+          ref: v0.2.1
+          path: rubberbandbox
+
+      - name: Let bubblewrap use unprivileged user namespaces
+        run: |
+          sudo sysctl -w kernel.unprivileged_userns_clone=1 || true
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+
+      - name: "Full test suite (a skip fails CI: a missing bwrap must not pass as green)"
+        working-directory: gateway
+        run: |
+          set -o pipefail
+          nix develop ../rubberbandbox -c env PYTHONPATH="$PWD:$PWD/../rubberbandbox" \
+            python -m pytest -q -rs 2>&1 | tee pytest.log
+          if grep -qE '[0-9]+ skipped' pytest.log; then
+            echo "::error::tests were skipped; CI must run the whole suite"
+            exit 1
+          fi
