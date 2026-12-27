@@ -5,11 +5,12 @@ model receives a labeled token (V<n>) it can pass by reference. Egress carrying 
 values needs an owner grant or a per-call approval, and every crossing is in the audit log.
 
   python -m rbbrbndbx_gateway.gateway --state DIR --config FILE          (run: MCP over stdio)
-  python -m rbbrbndbx_gateway.gateway --state DIR owner pending|show ID|approve ID|deny ID|review SERVER|commit SERVER DIGEST|discard SERVER|grant KIND DEST [TTL]|manifest KIND EFFECT [ARG=ROLE ...]|audit [N]|cases [N]|digest [N]|notices [N]
+  python -m rbbrbndbx_gateway.gateway --state DIR owner pending|show ID|approve ID|deny ID|review SERVER|commit SERVER DIGEST|discard SERVER|grant KIND DEST [TTL]|grants|revoke G<n>|manifest KIND EFFECT [ARG=ROLE ...]|audit [N]|cases [N]|digest [N]|notices [N]
 """
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -62,8 +63,14 @@ from rubberbandbox.core.registry import OVERRIDABLE, PATH_MOVED, BonesError
 from rubberbandbox.core.store import Store, egress_from_blob, parse_id
 
 from . import __version__
+from .workers import StateLock, UnlockedAdapter, Worker
 
 WITHHELD = "failed: detail withheld, it may quote private values (the owner sees it in the audit log)"
+INTERRUPTED = "interrupted: the gateway stopped during this action; it may have taken effect and is not retried"
+LOCAL = ""  # the worker for adapters no server owns (outbox, scripted replies); never a server name
+MAX_WAITING = 64  # calls queued per server, and requests parked, before the gateway stops taking more
+MAX_APPROVAL_WAIT = 45.0  # seconds; below the usual client tool timeout of 60
+SETTLE = 2.0  # how long a read waits for an owner action or tool change already under way
 OUTBOX_SCHEMA = Schema("outbox", {"intent": EnumField("none", "send")})
 OUTBOX_DESC = ToolDescriptor(
     "outbox", "send",
@@ -300,11 +307,13 @@ def declared_overrides(kind: str, raw: object) -> frozenset[str]:
 class Gateway:
     public_args: set[str] | frozenset[str] = frozenset()  # kinds whose typed args the owner declared public
     config_overrides: Mapping[str, frozenset[str]] = {}  # kind -> library checks the owner waived in config
+    lock = StateLock()  # guards everything below; __init__ gives each gateway its own
 
     def __init__(self, state: str, config_path: str) -> None:
         with open(config_path, encoding="utf-8") as fh:
             cfg = json.load(fh)
         os.makedirs(state, exist_ok=True)
+        self.lock = StateLock()
         self.state, self.db_path = state, os.path.join(state, "gateway.db")
         self.clients: dict[str, mcp.McpClient] = {}
         self.server_packs: dict[str, ManifestPack] = {}
@@ -413,6 +422,8 @@ class Gateway:
         digest_cfg = cfg.get("digest", {})
         digest_config = DigestConfig(interval=float(digest_cfg.get("interval", 3600.0)),
                                      per_cluster=int(digest_cfg.get("per_cluster", 3)))
+        # a net: adapter only ever runs on a proxy thread, which never holds the lock
+        adapters = {k: a if k.startswith("net:") else UnlockedAdapter(a, self.lock) for k, a in adapters.items()}
         self.sb = Sandbox(mounts, adapters, hands=None, clock=time.time, rng=random.SystemRandom(),
                           db=self.db_path, clerk_budget=clerk_budget, lane=lane, digest=digest_config)
         for client in self.clients.values():
@@ -496,61 +507,66 @@ class Gateway:
         owner pre-declared a manifest for them in config, and dropped tools are tombstoned.
         A new tool whose declared manifest is rejected is treated as dropped."""
         for client in list(self.clients.values()):
-            if not client.tools_changed:
-                continue
-            server = client.cfg.name
-            try:
+            self.sync_server(client)
+
+    def sync_server(self, client) -> None:
+        if not client.tools_changed:
+            return
+        server = client.cfg.name
+        try:
+            with self.lock.released():
                 tools = client.list_tools()
-            except Exception as exc:
-                self.sb.store.audit(self.sb.clock(), "server.error", server=server, error=repr(exc))
-                continue
-            adapter = self.server_adapters.get(server)
-            pack = self.server_packs.get(server)
-            live = {d.kind for d in tools}
-            for d in tools:
-                self.tombstones.pop(d.kind, None)
-                if d.kind in self.descriptors:
-                    self.descriptors[d.kind] = d
-                    self.registry.observe(d)
-                    continue
-                # a tool the server gained since mount
+        except Exception as exc:
+            self.sb.store.audit(self.sb.clock(), "server.error", server=server, error=repr(exc))
+            return
+        adapter = self.server_adapters.get(server)
+        pack = self.server_packs.get(server)
+        live = {d.kind for d in tools}
+        for d in tools:
+            self.tombstones.pop(d.kind, None)
+            if d.kind in self.descriptors:
                 self.descriptors[d.kind] = d
-                if adapter is not None:
-                    adapter.add_tool(d)
-                if d.kind not in self.sb.kinds:
-                    if adapter is None:
-                        self.sb.store.audit(self.sb.clock(), "tool.new", kind=d.kind,
-                                            note="new tool has no adapter and was not mounted")
-                        continue
-                    self.sb.add_kind(compile_kind(conservative(d.kind, mcp._args(d))), adapter, pack)
                 self.registry.observe(d)
-                declared = self.config_manifests.get(d.kind)
-                if declared is not None:
-                    try:
-                        self._approve_declared(declared, d)
-                    except BonesError as exc:  # an older approval may exist: it must not stay usable
-                        now = self.sb.clock()
-                        self.sb.store.audit(now, "manifest.rejected", kind=d.kind, error=str(exc))
-                        self.sb.approvals.notice("manifest.rejected", server, d.kind, now)
-                        live.discard(d.kind)
-                        continue
-                    self.registry.observe(d)
-                else:
+                continue
+            # a tool the server gained since mount
+            self.descriptors[d.kind] = d
+            if adapter is not None:
+                adapter.add_tool(d)
+            if d.kind not in self.sb.kinds:
+                if adapter is None:
+                    self.sb.store.audit(self.sb.clock(), "tool.new", kind=d.kind,
+                                        note="new tool has no adapter and was not mounted")
+                    continue
+                self.sb.add_kind(compile_kind(conservative(d.kind, mcp._args(d))),
+                                     UnlockedAdapter(adapter, self.lock), pack)
+            self.registry.observe(d)
+            declared = self.config_manifests.get(d.kind)
+            if declared is not None:
+                try:
+                    self._approve_declared(declared, d)
+                except BonesError as exc:  # an older approval may exist: it must not stay usable
                     now = self.sb.clock()
-                    self.sb.store.audit(now, "tool.new", kind=d.kind,
-                                        note="new tool mounted conservatively; approve a manifest to list it")
-                    self.sb.approvals.notice("tool.new", server, d.kind, now)
-            known = {k for k in self.descriptors if k.partition("/")[0] == server}
-            for kind in sorted(known - live):
-                self.tombstones[kind] = self.descriptors.pop(kind)
-                if adapter is not None:
-                    try:
-                        adapter.remove_tool(kind)
-                    except KeyError:
-                        pass
-                self.sb.invalidate_kind(kind)
-                self.sb.store.audit(self.sb.clock(), "tool.removed", kind=kind, server=server)
-            self._rebuild_by_wire()
+                    self.sb.store.audit(now, "manifest.rejected", kind=d.kind, error=str(exc))
+                    self.sb.approvals.notice("manifest.rejected", server, d.kind, now)
+                    live.discard(d.kind)
+                    continue
+                self.registry.observe(d)
+            else:
+                now = self.sb.clock()
+                self.sb.store.audit(now, "tool.new", kind=d.kind,
+                                    note="new tool mounted conservatively; approve a manifest to list it")
+                self.sb.approvals.notice("tool.new", server, d.kind, now)
+        known = {k for k in self.descriptors if k.partition("/")[0] == server}
+        for kind in sorted(known - live):
+            self.tombstones[kind] = self.descriptors.pop(kind)
+            if adapter is not None:
+                try:
+                    adapter.remove_tool(kind)
+                except KeyError:
+                    pass
+            self.sb.invalidate_kind(kind)
+            self.sb.store.audit(self.sb.clock(), "tool.removed", kind=kind, server=server)
+        self._rebuild_by_wire()
 
     def poll_inbound(self, state_lock: threading.RLock) -> None:
         """Poll configured jsonl sources; untrusted text goes through the pack's clerk and airlock."""
@@ -748,8 +764,8 @@ class Gateway:
         if outcome.status == "held":
             aid, _, why = outcome.reason.partition(": ")
             return {"status": "held", "kind": kind, "approval": aid, "reason": why or outcome.reason,
-                    "note": "nothing left the box; the owner must approve, then call rbb_approval "
-                            "with this id to collect the result"}
+                    "note": "nothing left the box; the owner must approve. Call rbb_approval with this id to "
+                            "collect the result, with wait (seconds) to wait for the owner"}
         if outcome.status == "sent":
             payload: dict[str, object] = {"status": "sent", "kind": kind}
             row = self.sb.store.db.execute(
@@ -803,7 +819,7 @@ class Gateway:
             "SELECT status, result FROM owner_queue WHERE ref=? ORDER BY id DESC LIMIT 1", (aid,)).fetchone()
         if q is not None and q[1]:
             failed = q[0] == "failed" or q[1].startswith("failed")
-            info["owner_result"] = WITHHELD if failed else self._no_paths(q[1])
+            info["owner_result"] = q[1] if q[1] == INTERRUPTED else WITHHELD if failed else self._no_paths(q[1])
         sent = self.sb.store.db.execute(
             "SELECT detail FROM audit WHERE event='door.sent' AND json_extract(detail, '$.ref')=? "
             "ORDER BY seq DESC LIMIT 1", (aid,)).fetchone()
@@ -817,6 +833,11 @@ class Gateway:
                 else:
                     info.update(output_ref=v.id, output_label=describe(v),
                                 note="private output withheld: pass this token as an argument to use its value")
+        elif q is not None and q[0] == "running":
+            info.update(status="running", note="the owner approved this and it is being sent now: do not repeat the call")
+        elif q is not None and q[1] == INTERRUPTED and row[2]:  # consumed: the door had let it through
+            info.update(status="unknown", note="the gateway stopped while sending this: it may have been sent. "
+                                               "Do not repeat the call; ask the owner")
         elif row[1] == "pending":
             info["status"] = "pending"
         elif row[1] == "denied":
@@ -859,8 +880,9 @@ class Gateway:
         out.append({
             "name": "rbb_approval",
             "description": "Check an approval id returned by a held call. After the owner approves, returns "
-                           "status and the result token (or output).",
-            "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}},
+                           "status and the result token (or output). Set wait to stay on the line up to that many "
+                           f"seconds (at most {MAX_APPROVAL_WAIT:.0f}) while the owner decides.",
+            "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "wait": {"type": "number"}},
                             "required": ["id"]},
         })
         if self.inbound_schema is not None:
@@ -875,54 +897,91 @@ class Gateway:
 
 
 def drain_owner(sb: Sandbox, gw: Gateway | None = None) -> None:
-    rows = sb.store.db.execute(
-        "SELECT id, action, ref FROM owner_queue WHERE status='queued' ORDER BY id").fetchall()
-    for row_id, action, ref in rows:
-        try:
-            if action == "approve":
-                outcome = sb.owner_approve(ref)
-                status, result = "done", f"{outcome.status}: {outcome.reason}"
-            elif action == "deny":
-                sb.owner_deny(ref)
-                status, result = "done", "denied"
-            elif action == "stiffen":
-                sb.stiffen(ref)
-                status, result = "done", "stiffened"
-            elif action == "manifest":
-                if gw is None:
-                    raise ValueError("manifest action needs the gateway")
-                spec = json.loads(ref)
-                manifest = ToolManifest(str(spec["kind"]), str(spec["effect"]),
-                                        {str(a): str(r) for a, r in dict(spec.get("args", {})).items()})
-                desc = gw.descriptors.get(manifest.name)
-                if desc is None:
-                    raise ValueError(f"no live descriptor for {manifest.name!r}")
-                gw.registry.approve(manifest, desc)
-                gw._rebuild_by_wire()
-                status, result = "done", f"approved {manifest.name}"
-            elif action in ("review", "commit", "discard"):
-                if gw is None:
-                    raise ValueError(f"{action} action needs the gateway")
-                server, _, digest = ref.partition(" ")
-                client = gw.clients.get(server)
-                if client is None:
-                    raise ValueError(f"no server {server!r}")
-                if action == "review":
+    """Run every queued owner action now, in order, on this thread."""
+    for row in _queued(sb):
+        run_owner(sb, gw, *row)
+
+
+def _queued(sb: Sandbox) -> list[tuple]:
+    return sb.store.db.execute("SELECT id, action, ref FROM owner_queue WHERE status='queued' ORDER BY id").fetchall()
+
+
+def run_owner(sb: Sandbox, gw: Gateway | None, row_id: int, action: str, ref: str) -> None:
+    """Claim one owner action and run it. The claim is what makes it run at most once: a row left
+    `running` by a crash is reported as interrupted, never retried."""
+    if not sb.store.db.execute("UPDATE owner_queue SET status='running' WHERE id=? AND status='queued'",
+                               (row_id,)).rowcount:
+        return  # withdrawn by the owner, or claimed elsewhere
+    try:
+        if action == "approve":
+            outcome = sb.owner_approve(ref)
+            status, result = "done", f"{outcome.status}: {outcome.reason}"
+        elif action == "deny":
+            sb.owner_deny(ref)
+            status, result = "done", "denied"
+        elif action == "stiffen":
+            sb.stiffen(ref)
+            status, result = "done", "stiffened"
+        elif action == "manifest":
+            if gw is None:
+                raise ValueError("manifest action needs the gateway")
+            spec = json.loads(ref)
+            manifest = ToolManifest(str(spec["kind"]), str(spec["effect"]),
+                                    {str(a): str(r) for a, r in dict(spec.get("args", {})).items()})
+            desc = gw.descriptors.get(manifest.name)
+            if desc is None:
+                raise ValueError(f"no live descriptor for {manifest.name!r}")
+            gw.registry.approve(manifest, desc)
+            gw._rebuild_by_wire()
+            status, result = "done", f"approved {manifest.name}"
+        elif action in ("review", "commit", "discard"):
+            if gw is None:
+                raise ValueError(f"{action} action needs the gateway")
+            server, _, digest = ref.partition(" ")
+            client = gw.clients.get(server)
+            if client is None:
+                raise ValueError(f"no server {server!r}")
+            if action == "review":
+                with gw.lock.released():
                     status, result = "done", render_review(client.review())
-                else:
-                    client.commit(digest) if action == "commit" else client.discard()
-                    sb.store.audit(sb.clock(), f"stage.{action}", server=server, digest=digest)
-                    status, result = "done", f"{action} done: {server}"
             else:
-                raise ValueError(f"unknown owner action: {action!r}")
-        except Exception as exc:
-            status, result = "failed", repr(exc)
-        sb.store.db.execute("UPDATE owner_queue SET status=?, result=? WHERE id=?",
-                            (status, result if action == "review" else result[:500], row_id))
+                with gw.lock.released():  # stops and relaunches the server
+                    client.commit(digest) if action == "commit" else client.discard()
+                sb.store.audit(sb.clock(), f"stage.{action}", server=server, digest=digest)
+                status, result = "done", f"{action} done: {server}"
+        else:
+            raise ValueError(f"unknown owner action: {action!r}")
+    except Exception as exc:
+        status, result = "failed", repr(exc)
+    sb.store.db.execute("UPDATE owner_queue SET status=?, result=? WHERE id=?",
+                        (status, result if action == "review" else result[:500], row_id))
+
+
+def claim_state(gw: Gateway):
+    """Hold a shared lock on the state directory while serving. Only a gateway that finds itself
+    alone may call leftover `running` rows interrupted: otherwise a live one may still be on them."""
+    fh = open(os.path.join(gw.state, "gateway.lock"), "a")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        pass
+    else:
+        with gw.lock, gw.sb.store.tx() as db:
+            rows = db.execute("SELECT id, action, ref FROM owner_queue WHERE status='running'").fetchall()
+            for row_id, action, ref in rows:
+                db.execute("UPDATE owner_queue SET status='failed', result=? WHERE id=?", (INTERRUPTED, row_id))
+                gw.sb.store.audit(gw.sb.clock(), "owner.interrupted", action=action, ref=ref)
+    fcntl.flock(fh, fcntl.LOCK_SH)
+    return fh
 
 
 def _ok(rid, result):
     return {"jsonrpc": "2.0", "id": rid, "result": result}
+
+
+def _tool_result(rid, payload: Mapping[str, object]) -> dict:
+    return _ok(rid, {"content": [{"type": "text", "text": json.dumps(payload, sort_keys=True)}],
+                     "isError": payload.get("status") in ("error", "rejected")})
 
 
 def handle(gw: Gateway, msg: dict) -> dict | None:
@@ -950,55 +1009,249 @@ def handle(gw: Gateway, msg: dict) -> dict | None:
             payload = gw.call_tool(gw.by_wire[name], arguments)
         else:
             payload = {"status": "error", "reason": f"unknown tool {name!r}"}
-        return _ok(rid, {"content": [{"type": "text", "text": json.dumps(payload, sort_keys=True)}],
-                         "isError": payload.get("status") in ("error", "rejected")})
+        return _tool_result(rid, payload)
     return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"method not found: {method}"}}
 
 
+class Session:
+    """One client on stdio. The reader only dispatches: work for a downstream server runs on that
+    server's worker, everything else is answered at once, and a request that waits is parked."""
+
+    def __init__(self, gw: Gateway) -> None:
+        self.gw, self.lock = gw, gw.lock
+        self._out = threading.Lock()  # taken after the state lock, never before it
+        self._workers = {name: Worker(name or "local") for name in (LOCAL, *gw.clients)}
+        self._dispatched: set[int] = set()  # owner_queue rows already on a worker
+        self._catalog_jobs = 0  # queued or running jobs that may change the tool list
+        self._syncing: set[str] = set()
+        self._ticking = False
+        self._parked: list[tuple[str, float, object, dict]] = []  # key, deadline, ready, request
+        with self.lock:
+            self._announced = self._names()
+
+    def _names(self) -> set[str]:
+        return {t["name"] for t in self.gw.tools_list()}
+
+    def send(self, msg: dict) -> None:
+        with self._out:
+            sys.stdout.write(json.dumps(msg) + "\n")
+            sys.stdout.flush()
+
+    def answer(self, msg: dict) -> dict | None:
+        try:
+            return handle(self.gw, msg)
+        except Exception as exc:  # one bad request must not take the door down
+            print(f"gateway: request failed: {exc!r}", file=sys.stderr)
+            return None if msg.get("id") is None else {
+                "jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32603, "message": "internal error"}}
+
+    # ---- routing ----
+
+    def _home(self, kind: str) -> str:
+        server = kind.partition("/")[0]
+        return server if server in self.gw.clients else LOCAL
+
+    def _route(self, name: object) -> str | None:
+        """The worker for a wire tool name. A tool its server has only just announced is not in the
+        catalog yet, so it goes by prefix to the worker that will learn about it first."""
+        if not isinstance(name, str):
+            return None
+        if name in self.gw.by_wire:
+            return self._home(self.gw.by_wire[name])
+        owners = [s for s in self.gw.clients if name.startswith(wire_name(f"{s}/"))]
+        return max(owners, key=len) if owners else None
+
+    def _owner_home(self, action: str, ref: str) -> str:
+        if action in ("review", "commit", "discard"):
+            server = ref.partition(" ")[0]
+            return server if server in self.gw.clients else LOCAL
+        try:
+            if action == "manifest":
+                return self._home(str(json.loads(ref)["kind"]))
+            egress = self.gw.sb.approvals.egress_of(ref)
+            return self._home(egress.kind) if egress is not None else LOCAL
+        except (ValueError, KeyError, TypeError):
+            return LOCAL  # it fails there, and the row records why
+
+    def _on(self, server: str, fn) -> object:
+        """Run `fn` under the state lock, after any tool change its server has announced."""
+        with self.lock:
+            client = self.gw.clients.get(server)
+            if client is not None:
+                try:
+                    self.gw.sync_server(client)
+                except Exception as exc:
+                    print(f"gateway: tool sync failed: {exc!r}", file=sys.stderr)
+            return fn()
+
+    # ---- background work ----
+
+    def pump(self) -> None:
+        """Hand queued owner actions and announced tool changes to the workers they belong to."""
+        with self.lock:
+            for row in _queued(self.gw.sb):
+                row_id, action, ref = row
+                if row_id in self._dispatched:
+                    continue
+                if action in ("deny", "stiffen"):  # tightening waits for nobody
+                    run_owner(self.gw.sb, self.gw, *row)
+                    continue
+                self._dispatched.add(row_id)
+                self._catalog_jobs += action == "manifest"
+                home = self._owner_home(action, ref)
+                self._workers[home].submit(lambda home=home, row=row: self._owner_job(home, row))
+            for server, client in self.gw.clients.items():
+                if client.tools_changed and server not in self._syncing:
+                    self._syncing.add(server)
+                    self._catalog_jobs += 1
+                    self._workers[server].submit(lambda server=server: self._sync_job(server))
+
+    def _owner_job(self, home: str, row: tuple) -> None:
+        try:
+            self._on(home, lambda: run_owner(self.gw.sb, self.gw, *row))
+        finally:
+            with self.lock:
+                self._dispatched.discard(row[0])
+                self._catalog_jobs -= row[1] == "manifest"
+            self.settle()
+
+    def _sync_job(self, server: str) -> None:
+        try:
+            self._on(server, lambda: None)
+        finally:
+            with self.lock:
+                self._syncing.discard(server)
+                self._catalog_jobs -= 1
+            self.settle()
+
+    def _lane_job(self) -> None:
+        try:
+            with self.lock:
+                self.gw.sb.tick()
+        finally:
+            with self.lock:
+                self._ticking = False
+
+    def tick(self) -> None:
+        sb = self.gw.sb
+        self.pump()
+        with self.lock:
+            due = sb.store.db.execute("SELECT 1 FROM scheduled WHERE status='pending' AND send_at<=? LIMIT 1",
+                                      (sb.clock(),)).fetchone()
+            if due and not self._ticking:
+                self._ticking = True
+                self._workers[LOCAL].submit(self._lane_job)
+            digest = sb.digest()
+            if digest is not None:
+                sb.store.db.execute("INSERT INTO digests (at, body) VALUES (?,?)",
+                                    (sb.clock(), render_digest(digest, sb)))
+        self.settle()
+
+    def settle(self, final: bool = False) -> None:
+        """Announce a changed tool list, then answer parked requests that are ready or out of time.
+        Both are written under the state lock, so an old list never follows its change notice."""
+        with self.lock:
+            names = self._names()
+            if names != self._announced:
+                self._announced = names
+                self.send({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+            now, parked, self._parked = time.monotonic(), self._parked, []
+            for item in parked:
+                _, deadline, ready, msg = item
+                if final or now >= deadline or ready():  # type: ignore[operator]
+                    self.send(self.answer(msg))  # type: ignore[arg-type]
+                else:
+                    self._parked.append(item)
+
+    # ---- requests ----
+
+    def _call_job(self, server: str, msg: dict) -> None:
+        def run():
+            if self._route(msg["params"]["name"]) not in (server, None):
+                return self.dispatch(msg)  # the sync placed this tool on another server
+            return self.answer(msg)
+        response = self._on(server, run)
+        if response is not None:
+            self.send(response)
+        self.settle()
+        self.pump()  # the call may have announced a tool change
+
+    def _waits_for(self, name: object, arguments: Mapping[str, object]):
+        """(ready, seconds) for a request that should not be answered from a state about to change."""
+        if name is None:
+            return (lambda: self._catalog_jobs == 0), SETTLE
+        aid, wait = arguments.get("id"), arguments.get("wait")
+        if isinstance(wait, (int, float)) and not isinstance(wait, bool) and wait > 0:
+            return (lambda: self.gw.approval_info(aid).get("status") not in ("pending", "running"),
+                    min(float(wait), MAX_APPROVAL_WAIT))
+        return (lambda: not isinstance(aid, str) or self.gw.sb.store.db.execute(
+            "SELECT 1 FROM owner_queue WHERE ref=? AND status IN ('queued','running')",
+            (aid,)).fetchone() is None), SETTLE
+
+    def dispatch(self, msg: dict) -> None:
+        method, rid = msg.get("method"), msg.get("id")
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        key = json.dumps(rid, sort_keys=True)
+        if rid is None:
+            if method == "notifications/cancelled" and params.get("requestId") is not None:
+                self.cancel(json.dumps(params["requestId"], sort_keys=True))
+            return
+        name = params.get("name") if method == "tools/call" else None
+        arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        with self.lock:
+            server = self._route(name)
+            if server is not None:
+                if not self._workers[server].submit(lambda: self._call_job(server, msg), key, MAX_WAITING):
+                    self.send(_tool_result(rid, {
+                        "status": "rejected",
+                        "reason": f"busy: {MAX_WAITING} calls are already waiting for this tool's server. "
+                                  "Nothing was sent; try again later"}))
+                return
+            if (method == "tools/list" or name == "rbb_approval") and len(self._parked) < MAX_WAITING:
+                ready, seconds = self._waits_for(name, arguments)
+                if not ready():
+                    self._parked.append((key, time.monotonic() + seconds, ready, msg))
+                    return
+            self.send(self.answer(msg))  # type: ignore[arg-type]
+
+    def cancel(self, key: str) -> None:
+        """Drop a request that has not started. One already sent runs on and is recorded."""
+        with self.lock:
+            self._parked = [p for p in self._parked if p[0] != key]
+        for worker in self._workers.values():
+            if worker.cancel(key):
+                return
+
+    def close(self) -> None:
+        """Finish what was accepted, then answer whatever is still parked."""
+        for worker in self._workers.values():
+            worker.close()
+        self.settle(final=True)
+
+
 def serve(gw: Gateway) -> int:
-    state_lock = threading.RLock()
-
-    def work(fn):
-        with state_lock:
-            before = {t["name"] for t in gw.tools_list()}
-            try:
-                drain_owner(gw.sb, gw)
-                gw.sync_tools()
-                gw.sb.tick()
-                digest = gw.sb.digest()
-                if digest is not None:
-                    gw.sb.store.db.execute("INSERT INTO digests (at, body) VALUES (?,?)",
-                                           (gw.sb.clock(), render_digest(digest, gw.sb)))
-            except Exception as exc:
-                print(f"gateway: owner tick failed: {exc!r}", file=sys.stderr)
-            result = fn()
-            # still under the serve lock: a visible-catalog change is pushed, never raced
-            if {t["name"] for t in gw.tools_list()} != before:
-                sys.stdout.write(json.dumps(
-                    {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}) + "\n")
-                sys.stdout.flush()
-            return result
-
+    held = claim_state(gw)
+    session = Session(gw)
     stop = threading.Event()
 
     def inbound_worker():
         while not stop.wait(0.25):
             try:
-                gw.poll_inbound(state_lock)
+                gw.poll_inbound(gw.lock)
             except Exception as exc:
-                with state_lock:
+                with gw.lock:
                     gw.sb.store.audit(gw.sb.clock(), "inbound.worker_error", error=repr(exc))
 
     def ticker():
         while not stop.wait(0.25):
             try:
-                work(lambda: None)
+                session.tick()
             except Exception as exc:
                 print(f"gateway: tick failed: {exc!r}", file=sys.stderr)
 
-    threading.Thread(target=ticker, daemon=True).start()
-    worker = threading.Thread(target=inbound_worker, daemon=True)
-    worker.start()
+    threads = [threading.Thread(target=t, daemon=True) for t in (ticker, inbound_worker)]
+    for t in threads:
+        t.start()
     try:
         for line in sys.stdin:
             line = line.strip()
@@ -1011,20 +1264,20 @@ def serve(gw: Gateway) -> int:
             if not isinstance(msg, dict):
                 continue
             try:
-                response = work(lambda: handle(gw, msg))
-            except Exception as exc:  # one bad request must not take the door down
-                print(f"gateway: request failed: {exc!r}", file=sys.stderr)
-                response = None if msg.get("id") is None else {
-                    "jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32603, "message": "internal error"}}
-            if response is not None:
-                with state_lock:  # serialize with list_changed notifications from the ticker
-                    sys.stdout.write(json.dumps(response) + "\n")
-                    sys.stdout.flush()
+                session.pump()  # owner actions queued before a request take effect before it
+            except Exception as exc:
+                print(f"gateway: owner tick failed: {exc!r}", file=sys.stderr)
+            session.dispatch(msg)
     finally:
         stop.set()
-        worker.join()
-        for c in gw.clients.values():
-            c.close()
+        for t in threads:
+            t.join()
+        try:
+            session.close()
+        finally:
+            for c in gw.clients.values():
+                c.close()
+            held.close()
     return 0
 
 
@@ -1035,12 +1288,13 @@ def _queue_and_wait(store: Store, action: str, ref: str, timeout: float = 60.0) 
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         status, result = store.db.execute("SELECT status, result FROM owner_queue WHERE id=?", (rid,)).fetchone()
-        if status != "queued":
+        if status not in ("queued", "running"):
             print(result, file=sys.stdout if status == "done" else sys.stderr)
             return 0 if status == "done" else 1
         time.sleep(0.1)
     withdrawn = store.db.execute("DELETE FROM owner_queue WHERE id=? AND status='queued'", (rid,)).rowcount
-    print(f"{action} not confirmed: " + ("withdrawn (is the gateway running?)" if withdrawn else "see owner audit"),
+    print(f"{action} not confirmed: " + ("withdrawn (is the gateway running?)" if withdrawn else
+                                        "it has started; see owner audit for how it ends"),
           file=sys.stderr)
     return 1
 
@@ -1051,7 +1305,7 @@ def owner_main(state: str, args: list[str]) -> int:
         print(f"no gateway state at {db} (start the gateway first)", file=sys.stderr)
         return 2
     if not args:
-        print("owner commands: pending | show ID | approve ID | deny ID | grant KIND DEST [TTL] | "
+        print("owner commands: pending | show ID | approve ID | deny ID | grant KIND DEST [TTL] | grants | revoke G<n> | "
               "review SERVER | commit SERVER DIGEST | discard SERVER | "
               "manifest KIND EFFECT [ARG=ROLE ...] | audit [N] | cases [N] | "
               "digest [N] | notices [N]", file=sys.stderr)
@@ -1109,6 +1363,31 @@ def owner_main(state: str, args: list[str]) -> int:
             ttl = float(args[3]) if len(args) == 4 else 3600.0
             g = GrantBook(store).mint([args[1]], [args[2]], ttl, time.time())
             print(f"{g.id}\t{args[1]}\t{args[2]}\tttl={ttl:.0f}s")
+            return 0
+        if cmd == "grants":
+            now = time.time()
+            rows = store.db.execute("SELECT id, kinds, dests, expires_at FROM grants WHERE ended=0 AND expires_at>? "
+                                    "ORDER BY id", (now,)).fetchall()
+            if not rows:
+                print("no active grants")
+            for rid, kinds, dests, expires_at in rows:
+                print(f"G{rid}\t{_clean(', '.join(json.loads(kinds)))}\t{_clean(', '.join(json.loads(dests)))}"
+                      f"\texpires in {expires_at - now:.0f}s")
+            return 0
+        if cmd == "revoke":
+            rid = parse_id(args[1], "G") if len(args) == 2 else None
+            if rid is None:
+                print("usage: owner revoke G<id>", file=sys.stderr)
+                return 2
+            now, book = time.time(), GrantBook(store)
+            if store.db.execute("SELECT 1 FROM grants WHERE id=?", (rid,)).fetchone() is None:
+                print(f"unknown grant {args[1]}", file=sys.stderr)
+                return 2
+            if book.get_active(args[1], now) is None:
+                print(f"{args[1]} is not active (already revoked or expired)", file=sys.stderr)
+                return 1
+            book.end(args[1], now)  # the running gateway reads grants from the store at every check
+            print(f"revoked: {args[1]} (a call already sent is not recalled)")
             return 0
         if cmd == "manifest":
             if len(args) < 3:

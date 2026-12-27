@@ -2,13 +2,15 @@
 
 import json
 import shutil
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
 
 import rbbrbndbx_gateway
 from rbbrbndbx_gateway.gateway import Gateway, handle, inbound_clerk
-from rubberbandbox.clerks.llamacpp import DEFAULT_URL, LlamaCppClerk
+from rubberbandbox.clerks.llamacpp import LlamaCppClerk
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "gateway.json"
 FS_BIN = shutil.which("mcp-server-filesystem")
@@ -22,11 +24,32 @@ def test_server_info_reports_the_package_version():
 
 @pytest.mark.parametrize("pack", ["messaging", "triage"])
 def test_llamacpp_clerk_is_selectable(pack):
-    clerk = inbound_clerk({"pack": pack, "clerk": "llamacpp"})
-    assert isinstance(clerk, LlamaCppClerk)
-    assert clerk._current_url() == DEFAULT_URL
-    clerk = inbound_clerk({"pack": pack, "clerk": "llamacpp", "url": "http://127.0.0.1:9999"})
-    assert clerk._current_url() == "http://127.0.0.1:9999"
+    assert isinstance(inbound_clerk({"pack": pack, "clerk": "llamacpp"}), LlamaCppClerk)
+
+
+def test_llamacpp_clerk_asks_the_configured_server():
+    asked = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            asked.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            body = json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": '{"need": "x"}'}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            clerk = inbound_clerk({"clerk": "llamacpp", "url": f"http://127.0.0.1:{server.server_port}"})
+            assert clerk.extract("hello there") == {"need": "x"}
+        finally:
+            server.shutdown()
+    assert "hello there" in asked[0]["messages"][1]["content"]
 
 
 def test_llamacpp_clerk_refuses_a_remote_url():

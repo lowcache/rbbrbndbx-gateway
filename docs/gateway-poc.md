@@ -23,7 +23,7 @@ length, sha256 prefix) without the bytes, and `owner show ID` prints every argum
 the model never does. `rbb_approval` withholds a private destination (returns `destination_ref`).
 Repeated identical literals reuse their value id, so repeated held calls collapse to one approval.
 - An owner-minted grant (`owner grant KIND DEST TTL`) replaces per-call approval inside its scope;
-whole path components only (`/data/notes` covers `/data/notes/a.txt`, never `/data/notes-secret`).
+whole path components only (`/data/notes` covers `/data/notes/a.txt`, never `/data/notes-secret`). `owner grants` lists the active ones and `owner revoke G1` ends one early.
 - **Inbound clerk/airlock:** an optional `inbound` mount runs the messaging pack or the triage
 pack: records from a source (`jsonl`, `eml`, `thunderbird`, `imap`) are untrusted events, the
 clerk turns text into typed case-file fields (`need`/`requested_action`/refs, or mail
@@ -46,30 +46,54 @@ conservatively and unlisted (audited `tool.new` + notice) until a pre-declared c
 auto-approves them or the owner queues `owner manifest KIND EFFECT [ARG=ROLE ...]`; a new tool whose
 config manifest is rejected is not served (audited `manifest.rejected` + notice); dropped
 tools are tombstoned, invalidated and delisted. `tools.listChanged` is advertised and
-notifications are emitted under the serve lock.
+notifications are emitted under the state lock.
 - **Staged writes:** a write to a boxed folder lands in the stage, not on the host, even though the
 call reports `sent`. `owner review SERVER` prints the diff and its digest, `owner commit SERVER
 DIGEST` applies exactly that stage (the server restarts), `owner discard SERVER` drops it.
 - **Inbound worker:** one dedicated worker polls inbound sources. Clerk extraction runs off the
-MCP request lock; only prepare/finalize touch sandbox state, so a slow clerk never stalls MCP
+state lock; only prepare/finalize touch sandbox state, so a slow clerk never stalls MCP
 requests. Start-up quarantines interrupted `processing` records.
 - Every step lands in the append-only audit log (`owner audit N`; SQLite triggers reject UPDATE and DELETE; the rows are not hash-chained).
+
+## Concurrency
+
+Each downstream server has its own first-in, first-out worker, and one more serves local adapters (the outbox
+and scheduled replies). A slow server delays only its own calls.
+
+- **What runs on a server's worker:** its tool calls, approvals of them, manifest changes, tool-list syncs,
+  and `review`, `commit` and `discard`. A tool is never reclassified, nor its box replaced, during a call.
+- **What does not wait:** `initialize`, `ping`, `tools/list`, `rbb_approval`, `rbb_cases`, and the owner's
+  `deny`, `grant` and `revoke`.
+- **One state lock** guards shared state. It is let go only while an adapter call, a tool listing or a stage
+  action runs. The door has already checked and consumed the authorization by then.
+- **Permission is checked when a call leaves the queue.** A grant that ended while it waited no longer counts.
+  A call already sent is not recalled.
+- **Order:** replies keep their order per server, not across servers. MCP clients match them by id.
+- **Limits:** a server with 64 calls waiting refuses more as `busy`. `notifications/cancelled` drops a call
+  that has not started. Closing stdin finishes the accepted calls first.
+- **Waiting for the owner:** `rbb_approval` takes `wait` (seconds, at most 45) and answers as soon as the
+  approval is decided and sent. While an approved call is being sent its status is `running`.
+- **Crashes:** an owner action is claimed before it runs. If the gateway dies during one, the next start marks
+  it `interrupted` and never retries it. If the approval had already been used, `rbb_approval` says `unknown`:
+  it may have been sent. When several gateways share a state directory, this happens only once a
+  gateway starts with no other running.
 
 ## Run
 
 Inside the library's dev shell (see the [README](../README.md)):
 
 ```sh
-python -m pytest tests/test_gateway*.py -q     # e2e, worker, network, sources, smtp, dynamic, hardening, public args, overrides, withdrawal
+python -m pytest tests/test_gateway*.py -q     # e2e, worker, network, sources, smtp, dynamic, hardening, public args, overrides, withdrawal, concurrency
 python scripts/gateway_demo.py                 # narrated scripted-client walk
 python scripts/gateway_claude_smoke.py         # real Claude Code drives the gateway (costs a little)
+python scripts/gateway_agy_smoke.py            # real agy (antigravity-cli) drives the gateway (costs a little)
 ```
 
 Run mode (what a CLI launches):
 
 ```sh
 python -m rbbrbndbx_gateway.gateway --state DIR --config gateway.json
-python -m rbbrbndbx_gateway.gateway --state DIR owner pending|show A1|approve A1|deny A1|review SERVER|commit SERVER DIGEST|discard SERVER|grant KIND DEST [TTL]|manifest KIND EFFECT [ARG=ROLE ...]|audit [N]|cases [N]|digest [N]|notices [N]
+python -m rbbrbndbx_gateway.gateway --state DIR owner pending|show A1|approve A1|deny A1|review SERVER|commit SERVER DIGEST|discard SERVER|grant KIND DEST [TTL]|grants|revoke G1|manifest KIND EFFECT [ARG=ROLE ...]|audit [N]|cases [N]|digest [N]|notices [N]
 ```
 
 `gateway.json` (a complete one to copy is in [examples/](../examples/)):

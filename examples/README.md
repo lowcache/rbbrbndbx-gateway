@@ -44,5 +44,5 @@ rbbrbndbx-gateway --state /home/you/rbb/state owner show A1
 rbbrbndbx-gateway --state /home/you/rbb/state owner approve A1
 ```
 
-Then tell the model to check `A1` with `rbb_approval`. For staged writes, `owner review fs` prints the diff
+Then tell the model to check `A1` with `rbb_approval`, or have it call that with `wait: 45` before you approve. For staged writes, `owner review fs` prints the diff
 and a digest, and `owner commit fs DIGEST` applies it.

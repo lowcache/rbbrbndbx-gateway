@@ -42,8 +42,9 @@ directory with the library checked out beside it:
 nix develop ../rubberbandbox -c env PYTHONPATH="$PWD:$PWD/../rubberbandbox" python -m pytest -q
 ```
 
-If your temp directory is under `/tmp`, add `--basetemp="$HOME/.cache/rbb-pytest"` (pytest empties that
-directory): the box refuses read-only paths under `/tmp`, and a few tests put their fake server there.
+If your temp directory is under `/tmp`, add `--basetemp="$(mktemp -d "$HOME/.cache/rbb-pytest.XXXXXX")"`: the
+box refuses read-only paths under `/tmp`, and a few tests put their fake server there. Use a new directory
+each run; pytest cannot clear the overlay folders a previous run left.
 
 Install and run (neither package is on PyPI):
 
